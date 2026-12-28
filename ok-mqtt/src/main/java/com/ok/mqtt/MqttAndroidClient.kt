@@ -65,6 +65,12 @@ class MqttAndroidClient @JvmOverloads constructor(
     private var clientConnectOptions: MqttConnectOptions? = null
     private var connectToken: IMqttToken? = null
 
+    @Volatile
+    private var disconnecting = false
+
+    @Volatile
+    private var closed = false
+
     // The MqttCallback list provided by the application
     private var callbacksList: CopyOnWriteArrayList<MqttCallback> = CopyOnWriteArrayList()
     private var traceCallback: MqttTraceHandler? = null
@@ -95,7 +101,41 @@ class MqttAndroidClient @JvmOverloads constructor(
      *
      * @return `true` if connected, `false` otherwise.
      */
-    override fun isConnected() = clientHandle != null && mqttService?.isConnected(clientHandle!!) == true
+    override fun isConnected(): Boolean {
+        return try {
+            val handle = liveHandle() ?: return false
+            mqttService?.isConnected(handle) == true
+        } catch (e: Exception) {
+            Log.w(TAG, "isConnected failed: ${e.message}")
+            false
+        }
+    }
+
+    private fun liveHandle(): String? {
+        if (closed || disconnecting) return null
+        return clientHandle
+    }
+
+    private fun failToken(token: IMqttToken?, message: String) {
+        val exception = MqttException(
+            if (closed) MqttException.REASON_CODE_CLIENT_CLOSED.toInt()
+            else MqttException.REASON_CODE_CLIENT_NOT_CONNECTED.toInt(),
+            Throwable(message)
+        )
+        if (token is MqttTokenAndroid) {
+            token.notifyFailure(exception)
+        } else {
+            token?.actionCallback?.onFailure(token, exception)
+        }
+    }
+
+    private fun completeToken(token: IMqttToken?) {
+        if (token is MqttTokenAndroid) {
+            token.notifyComplete()
+        } else {
+            token?.actionCallback?.onSuccess(token)
+        }
+    }
 
     /**
      * Returns the client ID used by this client.
@@ -125,12 +165,18 @@ class MqttAndroidClient @JvmOverloads constructor(
      * connect will fail.
      */
     override fun close() {
-        mqttService?.let {
-            if (clientHandle == null) {
-                clientHandle = it.getClient(serverURI, clientId, context.applicationInfo.packageName, persistence)
+        closed = true
+        disconnecting = true
+        val service = mqttService
+        val handle = clientHandle
+        if (service != null && handle != null) {
+            try {
+                service.close(handle)
+            } catch (e: Exception) {
+                Log.w(TAG, "close failed: ${e.message}")
             }
-            it.close(clientHandle!!)
         }
+        clientHandle = null
     }
 
     /**
@@ -191,6 +237,11 @@ class MqttAndroidClient @JvmOverloads constructor(
      */
     override fun connect(options: MqttConnectOptions, userContext: Any?, callback: IMqttActionListener?): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback)
+        if (closed) {
+            failToken(token, "client closed")
+            return token
+        }
+        disconnecting = false
         clientConnectOptions = options
         connectToken = token
 
@@ -246,18 +297,34 @@ class MqttAndroidClient @JvmOverloads constructor(
      * Actually do the mqtt connect operation
      */
     private fun doConnect(pingLogging: Boolean, keepPingRecords: Int) {
-        if (clientHandle == null) {
-            clientHandle =
-                mqttService!!.getClient(serverURI, clientId, context.applicationInfo.packageName, persistence, pingLogging, keepPingRecords)
+        val service = mqttService
+        if (service == null) {
+            failToken(connectToken, "not connected")
+            return
         }
-        mqttService!!.isTraceEnabled = traceEnabled
-        mqttService!!.setTraceCallbackId(clientHandle)
+        if (closed) {
+            failToken(connectToken, "client closed")
+            return
+        }
+        disconnecting = false
+        val handle = clientHandle
+        if (handle == null || !service.isHandleRegistered(handle)) {
+            clientHandle = service.getClient(
+                serverURI, clientId, context.applicationInfo.packageName, persistence, pingLogging, keepPingRecords
+            )
+        }
+        service.isTraceEnabled = traceEnabled
+        service.setTraceCallbackId(clientHandle)
         storeToken(connectToken)
         try {
-            mqttService!!.connect(clientHandle!!, clientConnectOptions, connectToken)
+            val registeredHandle = clientHandle
+            if (registeredHandle == null) {
+                failToken(connectToken, "not connected")
+                return
+            }
+            service.connect(registeredHandle, clientConnectOptions, connectToken)
         } catch (e: Exception) {
-            val listener = connectToken!!.actionCallback
-            listener?.onFailure(connectToken, e)
+            failToken(connectToken, e.message ?: "connect failed")
         }
     }
 
@@ -274,7 +341,7 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun disconnect(): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, null, null)
         storeToken(token)
-        mqttService!!.disconnect(clientHandle!!, null, token)
+        disconnectInternal(null, token, null)
         return token
     }
 
@@ -294,7 +361,7 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun disconnect(quiesceTimeout: Long): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, null, null)
         storeToken(token)
-        mqttService!!.disconnect(clientHandle!!, quiesceTimeout, null, token)
+        disconnectInternal(quiesceTimeout, token, null)
         return token
     }
 
@@ -312,7 +379,7 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun disconnect(userContext: Any?, callback: IMqttActionListener?): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback)
         storeToken(token)
-        mqttService?.disconnect(clientHandle!!, null, token)
+        disconnectInternal(null, token, null)
         return token
     }
 
@@ -346,8 +413,31 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun disconnect(quiesceTimeout: Long, userContext: Any?, callback: IMqttActionListener): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback)
         storeToken(token)
-        mqttService!!.disconnect(clientHandle!!, quiesceTimeout, null, token)
+        disconnectInternal(quiesceTimeout, token, null)
         return token
+    }
+
+    private fun disconnectInternal(quiesceTimeout: Long?, token: IMqttToken, invocationContext: String?) {
+        disconnecting = true
+        val service = mqttService
+        val handle = clientHandle
+        if (service == null || handle == null) {
+            completeToken(token)
+            disconnecting = false
+            clientHandle = null
+            return
+        }
+        try {
+            if (quiesceTimeout == null) {
+                service.disconnect(handle, invocationContext, token)
+            } else {
+                service.disconnect(handle, quiesceTimeout, invocationContext, token)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "disconnect failed: ${e.message}")
+            failToken(token, e.message ?: "not connected")
+            disconnecting = false
+        }
     }
 
     /**
@@ -407,8 +497,18 @@ class MqttAndroidClient @JvmOverloads constructor(
         message.isRetained = retained
         val token = MqttDeliveryTokenAndroid(this, userContext, callback, message)
         storeToken(token)
-        val internalToken = mqttService!!.publish(clientHandle!!, topic, payload, QoS.valueOf(qos), retained, null, token)
-        token.setDelegate(internalToken)
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            failToken(token, if (closed) "client closed" else "not connected")
+            return token
+        }
+        try {
+            val internalToken = service.publish(handle, topic, payload, QoS.valueOf(qos), retained, null, token)
+            token.setDelegate(internalToken)
+        } catch (e: Exception) {
+            failToken(token, e.message ?: "not connected")
+        }
         return token
     }
 
@@ -469,8 +569,18 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun publish(topic: String, message: MqttMessage, userContext: Any?, callback: IMqttActionListener?): IMqttDeliveryToken {
         val token = MqttDeliveryTokenAndroid(this, userContext, callback, message)
         storeToken(token)
-        val internalToken = mqttService!!.publish(clientHandle!!, topic, message, null, token)
-        token.setDelegate(internalToken)
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            failToken(token, if (closed) "client closed" else "not connected")
+            return token
+        }
+        try {
+            val internalToken = service.publish(handle, topic, message, null, token)
+            token.setDelegate(internalToken)
+        } catch (e: Exception) {
+            failToken(token, e.message ?: "not connected")
+        }
         return token
     }
 
@@ -521,7 +631,9 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun subscribe(topic: String, qos: Int, userContext: Any?, callback: IMqttActionListener?): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback, arrayOf(topic))
         storeToken(token)
-        mqttService!!.subscribe(clientHandle!!, topic, QoS.valueOf(qos), null, token)
+        invokeSubscribe(token) { service, handle ->
+            service.subscribe(handle, topic, QoS.valueOf(qos), null, token)
+        }
         return token
     }
 
@@ -625,7 +737,9 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun subscribe(topic: Array<String>, qos: IntArray, userContext: Any?, callback: IMqttActionListener?): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback, topic)
         storeToken(token)
-        mqttService!!.subscribe(clientHandle!!, topic, qos, null, token)
+        invokeSubscribe(token) { service, handle ->
+            service.subscribe(handle, topic, qos, null, token)
+        }
         return token
     }
 
@@ -704,8 +818,24 @@ class MqttAndroidClient @JvmOverloads constructor(
     ): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback, topicFilters)
         storeToken(token)
-        mqttService!!.subscribe(clientHandle!!, topicFilters, qos.map { QoS.valueOf(it) }.toTypedArray(), null, token, messageListeners)
+        invokeSubscribe(token) { service, handle ->
+            service.subscribe(handle, topicFilters, qos.map { QoS.valueOf(it) }.toTypedArray(), null, token, messageListeners)
+        }
         return token
+    }
+
+    private fun invokeSubscribe(token: IMqttToken, block: (MqttService, String) -> Unit) {
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            failToken(token, if (closed) "client closed" else "not connected")
+            return
+        }
+        try {
+            block(service, handle)
+        } catch (e: Exception) {
+            failToken(token, e.message ?: "not connected")
+        }
     }
 
     /**
@@ -742,7 +872,9 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun unsubscribe(topic: String, userContext: Any?, callback: IMqttActionListener?): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback)
         storeToken(token)
-        mqttService!!.unsubscribe(clientHandle!!, topic, null, token)
+        invokeSubscribe(token) { service, handle ->
+            service.unsubscribe(handle, topic, null, token)
+        }
         return token
     }
 
@@ -773,7 +905,9 @@ class MqttAndroidClient @JvmOverloads constructor(
     override fun unsubscribe(topic: Array<String>, userContext: Any?, callback: IMqttActionListener?): IMqttToken {
         val token: IMqttToken = MqttTokenAndroid(this, userContext, callback)
         storeToken(token)
-        mqttService!!.unsubscribe(clientHandle!!, topic, null, token)
+        invokeSubscribe(token) { service, handle ->
+            service.unsubscribe(handle, topic, null, token)
+        }
         return token
     }
 
@@ -799,7 +933,16 @@ class MqttAndroidClient @JvmOverloads constructor(
      * @return zero or more delivery tokens
      */
     override fun getPendingDeliveryTokens(): Array<IMqttDeliveryToken> {
-        return mqttService!!.getPendingDeliveryTokens(clientHandle!!)
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            return emptyArray()
+        }
+        return try {
+            service.getPendingDeliveryTokens(handle)
+        } catch (e: Exception) {
+            emptyArray()
+        }
     }
 
     /**
@@ -914,7 +1057,8 @@ class MqttAndroidClient @JvmOverloads constructor(
         } else if (MqttServiceConstants.TRACE_ACTION == action) {
             traceAction(data)
         } else {
-            mqttService!!.traceError("Callback action doesn't exist.")
+            mqttService?.traceError("Callback action doesn't exist.")
+                ?: Log.w(TAG, "Callback action doesn't exist.")
         }
     }
 
@@ -929,7 +1073,12 @@ class MqttAndroidClient @JvmOverloads constructor(
      */
     fun acknowledgeMessage(messageId: String): Boolean {
         if (messageAck == Ack.MANUAL_ACK) {
-            val status = mqttService!!.acknowledgeMessageArrival(clientHandle!!, messageId)
+            val service = mqttService
+            val handle = liveHandle()
+            if (service == null || handle == null) {
+                return false
+            }
+            val status = service.acknowledgeMessageArrival(handle, messageId)
             return status == Status.OK
         }
         return false
@@ -953,22 +1102,27 @@ class MqttAndroidClient @JvmOverloads constructor(
      */
     private fun connectAction(data: Bundle?) {
         val token = connectToken
-        (token as MqttTokenAndroid?)!!.setDelegate(MqttConnectTokenAndroid(data!!.getBoolean(MqttServiceConstants.SESSION_PRESENT)))
-        removeMqttToken(data)
-        simpleAction(token, data)
+        if (disconnecting || closed) {
+            failToken(token, "client disconnected")
+            data?.let { removeMqttToken(it) }
+            return
+        }
+        (token as MqttTokenAndroid?)?.setDelegate(MqttConnectTokenAndroid(data!!.getBoolean(MqttServiceConstants.SESSION_PRESENT)))
+        data?.let { removeMqttToken(it) }
+        if (data != null) {
+            simpleAction(token, data)
+        }
     }
 
     /**
      * Process a notification that we have disconnected
      */
     private fun disconnected(data: Bundle) {
+        disconnecting = false
         clientHandle = null // avoid reuse!
         val token = removeMqttToken(data)
         token?.let {
             (it as MqttTokenAndroid).notifyComplete()
-        }
-        callbacksList.forEach {
-            it.connectionLost(null)
         }
     }
 
@@ -1019,7 +1173,8 @@ class MqttAndroidClient @JvmOverloads constructor(
                 (token as MqttTokenAndroid).notifyFailure(exceptionThrown)
             }
         } else {
-            mqttService!!.traceError("simpleAction : token is null")
+            mqttService?.traceError("simpleAction : token is null")
+                ?: Log.w(TAG, "simpleAction : token is null")
         }
     }
 
@@ -1077,7 +1232,11 @@ class MqttAndroidClient @JvmOverloads constructor(
                 callbacksList.forEach { callback ->
                     callback.messageArrived(destinationName, message)
                 }
-                mqttService!!.acknowledgeMessageArrival(clientHandle!!, messageId)
+                val service = mqttService
+                val handle = clientHandle
+                if (service != null && handle != null) {
+                    service.acknowledgeMessageArrival(handle, messageId)
+                }
             } else {
                 message.messageId = messageId
                 callbacksList.forEach { callback ->
@@ -1086,7 +1245,7 @@ class MqttAndroidClient @JvmOverloads constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "failed: $e", e)
-            mqttService!!.traceError("messageArrivedAction failed: $e")
+            mqttService?.traceError("messageArrivedAction failed: $e")
         }
     }
 
@@ -1158,19 +1317,47 @@ class MqttAndroidClient @JvmOverloads constructor(
      * @param bufferOpts the DisconnectedBufferOptions
      */
     override fun setBufferOpts(bufferOpts: DisconnectedBufferOptions) {
-        mqttService!!.setBufferOpts(clientHandle!!, bufferOpts)
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            return
+        }
+        service.setBufferOpts(handle, bufferOpts)
     }
 
     override fun getBufferedMessageCount(): Int {
-        return mqttService!!.getBufferedMessageCount(clientHandle!!)
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            return 0
+        }
+        return try {
+            service.getBufferedMessageCount(handle)
+        } catch (e: Exception) {
+            0
+        }
     }
 
     override fun getBufferedMessage(bufferIndex: Int): MqttMessage {
-        return mqttService!!.getBufferedMessage(clientHandle!!, bufferIndex)
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            return MqttMessage()
+        }
+        return try {
+            service.getBufferedMessage(handle, bufferIndex)
+        } catch (e: Exception) {
+            MqttMessage()
+        }
     }
 
     override fun deleteBufferedMessage(bufferIndex: Int) {
-        mqttService!!.deleteBufferedMessage(clientHandle!!, bufferIndex)
+        val service = mqttService
+        val handle = liveHandle()
+        if (service == null || handle == null) {
+            return
+        }
+        service.deleteBufferedMessage(handle, bufferIndex)
     }
 
     override fun getInFlightMessageCount() = 0
@@ -1277,6 +1464,9 @@ class MqttAndroidClient @JvmOverloads constructor(
         override fun onServiceDisconnected(name: ComponentName) {
             Log.d(TAG, "Service disconnected")
             mqttService = null
+            clientHandle = null
+            disconnecting = false
+            serviceBound = false
         }
     }
 

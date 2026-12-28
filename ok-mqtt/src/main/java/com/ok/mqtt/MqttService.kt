@@ -180,10 +180,11 @@ import java.util.concurrent.ConcurrentHashMap
 class MqttService : Service(), MqttTraceHandler {
     companion object {
         private const val TAG = "MqttService"
+        private const val NOT_CONNECTED = "not connected"
     }
 
     // mapping from client handle strings to actual client connections.
-    internal val connections: MutableMap<String, MqttConnection> = ConcurrentHashMap()
+    internal val connections: ConcurrentHashMap<String, MqttConnection> = ConcurrentHashMap()
 
     // somewhere to persist received messages until we're sure that they've reached the application
     lateinit var messageDatabase: MqMessageDatabase
@@ -218,8 +219,14 @@ class MqttService : Service(), MqttTraceHandler {
     override fun onDestroy() {
         Log.i(TAG, "Destroy service")
         for (client in connections.values) {
-            client.disconnect(null, null)
+            try {
+                client.disconnect(null, null)
+                client.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "destroy close failed", e)
+            }
         }
+        connections.clear()
         serviceJob?.cancel()
         serviceJob = null
         serviceScope = null
@@ -278,12 +285,14 @@ class MqttService : Service(), MqttTraceHandler {
         keepPingRecords: Int = 1000
     ): String {
         val clientHandle = "$serverURI:$clientId:$contextId"
-        if (!connections.containsKey(clientHandle)) {
-            val client = MqttConnection(this, serverURI, clientId, persistence, clientHandle, pingLogging, keepPingRecords)
-            connections[clientHandle] = client
-        }
+        connections.putIfAbsent(
+            clientHandle,
+            MqttConnection(this, serverURI, clientId, persistence, clientHandle, pingLogging, keepPingRecords)
+        )
         return clientHandle
     }
+
+    fun isHandleRegistered(clientHandle: String): Boolean = connections.containsKey(clientHandle)
 
     /**
      * Connect to the MQTT server specified by a particular client
@@ -294,8 +303,17 @@ class MqttService : Service(), MqttTraceHandler {
      */
     @Throws(MqttException::class)
     fun connect(clientHandle: String, connectOptions: MqttConnectOptions?, activityToken: IMqttToken?) {
-        val client = getConnection(clientHandle)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.CONNECT_ACTION, activityToken, null)
+            return
+        }
         CoroutineScope(Dispatchers.IO).launch {
+            val current = findConnection(clientHandle)
+            if (current !== client) {
+                notifyHandleMissing(clientHandle, MqttServiceConstants.CONNECT_ACTION, activityToken, null)
+                return@launch
+            }
             client.connect(connectOptions, null, activityToken)
         }
     }
@@ -316,8 +334,10 @@ class MqttService : Service(), MqttTraceHandler {
      * @param clientHandle identifies the MqttConnection to use
      */
     fun close(clientHandle: String) {
-        val client = getConnection(clientHandle)
+        val client = findConnection(clientHandle) ?: return
         client.close()
+        connections.remove(clientHandle)
+        stopServiceIfIdle()
     }
 
     /**
@@ -342,17 +362,16 @@ class MqttService : Service(), MqttTraceHandler {
      * @param activityToken     arbitrary identifier to be passed back to the Activity
      */
     fun disconnect(clientHandle: String, invocationContext: String?, activityToken: IMqttToken?) {
-        if (isConnectionAvailable(clientHandle)) {
-            val client = getConnection(clientHandle)
+        val client = findConnection(clientHandle)
+        if (client != null) {
             client.disconnect(invocationContext, activityToken)
+            client.close()
             connections.remove(clientHandle)
-        } else
+        } else {
             Log.w(TAG, "Connection is not available $clientHandle")
-
-        // the activity has finished using us, so we can stop the service
-        // the activities are bound with BIND_AUTO_CREATE, so the service will
-        // remain around until the last activity disconnects
-        stopService()
+            notifyHandleMissing(clientHandle, MqttServiceConstants.DISCONNECT_ACTION, activityToken, invocationContext)
+        }
+        stopServiceIfIdle()
     }
 
     /**
@@ -364,14 +383,16 @@ class MqttService : Service(), MqttTraceHandler {
      * @param activityToken     arbitrary identifier to be passed back to the Activity
      */
     fun disconnect(clientHandle: String, quiesceTimeout: Long, invocationContext: String?, activityToken: IMqttToken) {
-        val client = getConnection(clientHandle)
-        client.disconnect(quiesceTimeout, invocationContext, activityToken)
-        connections.remove(clientHandle)
-
-        // the activity has finished using us, so we can stop the service
-        // the activities are bound with BIND_AUTO_CREATE, so the service will
-        // remain around until the last activity disconnects
-        stopService()
+        val client = findConnection(clientHandle)
+        if (client != null) {
+            client.disconnect(quiesceTimeout, invocationContext, activityToken)
+            client.close()
+            connections.remove(clientHandle)
+        } else {
+            Log.w(TAG, "Connection is not available $clientHandle")
+            notifyHandleMissing(clientHandle, MqttServiceConstants.DISCONNECT_ACTION, activityToken, invocationContext)
+        }
+        stopServiceIfIdle()
     }
 
     /**
@@ -380,7 +401,7 @@ class MqttService : Service(), MqttTraceHandler {
      * @param clientHandle identifies the MqttConnection to use
      * @return true if the specified client is connected to an MQTT server
      */
-    fun isConnected(clientHandle: String) = getConnection(clientHandle).isConnected
+    fun isConnected(clientHandle: String) = findConnection(clientHandle)?.isConnected == true
 
     /**
      * Publish a message to a topic
@@ -397,7 +418,12 @@ class MqttService : Service(), MqttTraceHandler {
     fun publish(
         clientHandle: String, topic: String, payload: ByteArray, qos: QoS, retained: Boolean, invocationContext: String?, activityToken: IMqttToken?
     ): IMqttDeliveryToken? {
-        return getConnection(clientHandle).publish(topic, payload, qos, retained, invocationContext, activityToken!!)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.SEND_ACTION, activityToken, invocationContext)
+            return null
+        }
+        return client.publish(topic, payload, qos, retained, invocationContext, activityToken)
     }
 
     /**
@@ -415,9 +441,14 @@ class MqttService : Service(), MqttTraceHandler {
         topic: String,
         message: MqttMessage,
         invocationContext: String?,
-        activityToken: IMqttToken
+        activityToken: IMqttToken?
     ): IMqttDeliveryToken? {
-        return getConnection(clientHandle).publish(topic, message, invocationContext, activityToken)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.SEND_ACTION, activityToken, invocationContext)
+            return null
+        }
+        return client.publish(topic, message, invocationContext, activityToken)
     }
 
     /**
@@ -430,7 +461,12 @@ class MqttService : Service(), MqttTraceHandler {
      * @param activityToken     arbitrary identifier to be passed back to the Activity
      */
     fun subscribe(clientHandle: String, topic: String, qos: QoS, invocationContext: String?, activityToken: IMqttToken) {
-        getConnection(clientHandle).subscribe(topic, qos, invocationContext, activityToken)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.SUBSCRIBE_ACTION, activityToken, invocationContext)
+            return
+        }
+        client.subscribe(topic, qos, invocationContext, activityToken)
     }
 
     /**
@@ -443,7 +479,12 @@ class MqttService : Service(), MqttTraceHandler {
      * @param activityToken     arbitrary identifier to be passed back to the Activity
      */
     fun subscribe(clientHandle: String, topic: Array<String>, qos: IntArray?, invocationContext: String?, activityToken: IMqttToken) {
-        getConnection(clientHandle).subscribe(topic, qos, invocationContext, activityToken)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.SUBSCRIBE_ACTION, activityToken, invocationContext)
+            return
+        }
+        client.subscribe(topic, qos, invocationContext, activityToken)
     }
 
     /**
@@ -460,7 +501,16 @@ class MqttService : Service(), MqttTraceHandler {
         clientHandle: String, topicFilters: Array<String>, qos: Array<QoS>, invocationContext: String?, activityToken: IMqttToken?,
         messageListeners: Array<IMqttMessageListener>?
     ) {
-        getConnection(clientHandle).subscribe(topicFilters, qos, invocationContext, activityToken!!, messageListeners)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.SUBSCRIBE_ACTION, activityToken, invocationContext)
+            return
+        }
+        if (activityToken == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.SUBSCRIBE_ACTION, null, invocationContext)
+            return
+        }
+        client.subscribe(topicFilters, qos, invocationContext, activityToken, messageListeners)
     }
 
     /**
@@ -472,7 +522,12 @@ class MqttService : Service(), MqttTraceHandler {
      * @param activityToken     arbitrary identifier to be passed back to the Activity
      */
     fun unsubscribe(clientHandle: String, topic: String, invocationContext: String?, activityToken: IMqttToken) {
-        getConnection(clientHandle).unsubscribe(topic, invocationContext, activityToken)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.UNSUBSCRIBE_ACTION, activityToken, invocationContext)
+            return
+        }
+        client.unsubscribe(topic, invocationContext, activityToken)
     }
 
     /**
@@ -484,7 +539,16 @@ class MqttService : Service(), MqttTraceHandler {
      * @param activityToken     arbitrary identifier to be passed back to the Activity
      */
     fun unsubscribe(clientHandle: String, topic: Array<String>, invocationContext: String?, activityToken: IMqttToken?) {
-        getConnection(clientHandle).unsubscribe(topic, invocationContext, activityToken!!)
+        val client = findConnection(clientHandle)
+        if (client == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.UNSUBSCRIBE_ACTION, activityToken, invocationContext)
+            return
+        }
+        if (activityToken == null) {
+            notifyHandleMissing(clientHandle, MqttServiceConstants.UNSUBSCRIBE_ACTION, null, invocationContext)
+            return
+        }
+        client.unsubscribe(topic, invocationContext, activityToken)
     }
 
     /**
@@ -494,20 +558,30 @@ class MqttService : Service(), MqttTraceHandler {
      * @return an array (possibly empty) of tokens
      */
     fun getPendingDeliveryTokens(clientHandle: String): Array<IMqttDeliveryToken> {
-        return getConnection(clientHandle).pendingDeliveryTokens
+        return findConnection(clientHandle)?.pendingDeliveryTokens ?: emptyArray()
     }
 
-    /**
-     * Get the MqttConnection identified by this client handle
-     *
-     * @param clientHandle identifies the MqttConnection
-     * @return the MqttConnection identified by this handle
-     */
-    private fun getConnection(clientHandle: String): MqttConnection {
-        return connections[clientHandle] ?: throw IllegalArgumentException("Invalid ClientHandle >$clientHandle<")
+    private fun findConnection(clientHandle: String): MqttConnection? = connections[clientHandle]
+
+    private fun notifyHandleMissing(
+        clientHandle: String,
+        action: String,
+        activityToken: IMqttToken?,
+        invocationContext: String?
+    ) {
+        val dataBundle = Bundle()
+        dataBundle.putString(MqttServiceConstants.CALLBACK_ACTION, action)
+        dataBundle.putString(MqttServiceConstants.CALLBACK_ACTIVITY_TOKEN, activityToken?.toString())
+        dataBundle.putString(MqttServiceConstants.CALLBACK_INVOCATION_CONTEXT, invocationContext)
+        dataBundle.putString(MqttServiceConstants.CALLBACK_ERROR_MESSAGE, NOT_CONNECTED)
+        callbackToActivity(clientHandle, Status.ERROR, dataBundle)
     }
 
-    private fun isConnectionAvailable(clientHandle: String) = connections.contains(clientHandle)
+    private fun stopServiceIfIdle() {
+        if (connections.isEmpty()) {
+            stopService()
+        }
+    }
 
     /**
      * Called by the Activity when a message has been passed back to the application
@@ -636,19 +710,19 @@ class MqttService : Service(), MqttTraceHandler {
      * Sets the DisconnectedBufferOptions for this client
      */
     fun setBufferOpts(clientHandle: String, bufferOpts: DisconnectedBufferOptions?) {
-        val client = getConnection(clientHandle)
-        client.setBufferOpts(bufferOpts)
+        findConnection(clientHandle)?.setBufferOpts(bufferOpts)
     }
 
-    fun getBufferedMessageCount(clientHandle: String) = getConnection(clientHandle).bufferedMessageCount
+    fun getBufferedMessageCount(clientHandle: String) = findConnection(clientHandle)?.bufferedMessageCount ?: 0
 
-    fun getBufferedMessage(clientHandle: String, bufferIndex: Int): MqttMessage = getConnection(clientHandle).getBufferedMessage(bufferIndex)
+    fun getBufferedMessage(clientHandle: String, bufferIndex: Int): MqttMessage =
+        findConnection(clientHandle)?.getBufferedMessage(bufferIndex) ?: MqttMessage()
 
     fun deleteBufferedMessage(clientHandle: String, bufferIndex: Int) {
-        getConnection(clientHandle).deleteBufferedMessage(bufferIndex)
+        findConnection(clientHandle)?.deleteBufferedMessage(bufferIndex)
     }
 
-    fun getInFlightMessageCount(clientHandle: String) = getConnection(clientHandle).inFlightMessageCount
+    fun getInFlightMessageCount(clientHandle: String) = findConnection(clientHandle)?.inFlightMessageCount ?: 0
 
     /*
      * Called in response to a change in network connection - after losing a

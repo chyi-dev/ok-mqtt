@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.os.PowerManager.WakeLock
 import android.util.Log
+import com.ok.mqtt.extension.serializable
 import com.ok.mqtt.ping.AlarmPingSender
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +82,7 @@ internal class MqttConnection(
     private var isConnecting = false
     private var wakelock: WakeLock? = null
     private var disconnectedBufferOptions: DisconnectedBufferOptions? = null
+    private val pendingConnectBundles = mutableListOf<Bundle>()
 
     /**
      * Connect to the server specified when we were instantiated
@@ -89,6 +91,7 @@ internal class MqttConnection(
      * @param invocationContext arbitrary data to be passed back to the application
      * @param activityToken     arbitrary identifier to be passed back to the Activity
      */
+    @Synchronized
     fun connect(options: MqttConnectOptions?, invocationContext: String?, activityToken: IMqttToken?) {
         connectOptions = options
         reconnectActivityToken = activityToken
@@ -155,8 +158,8 @@ internal class MqttConnection(
             }
             if (myClient != null) {
                 if (isConnecting) {
-                    service.traceDebug("myClient != null and the client is connecting. Connect return directly.")
-                    service.traceDebug("Connect return:isConnecting:$isConnecting.disconnected:$disconnected")
+                    service.traceDebug("myClient != null and the client is connecting. Queue connect token.")
+                    pendingConnectBundles.add(resultBundle)
                 } else if (!disconnected) {
                     service.traceDebug("myClient != null and the client is connected and notify!")
                     doAfterConnectSuccess(resultBundle)
@@ -179,13 +182,53 @@ internal class MqttConnection(
             service.traceError("Exception occurred attempting to connect: " + e.message)
             setConnectingState(false)
             handleException(resultBundle, e)
+            failPendingConnects(e.localizedMessage ?: NOT_CONNECTED)
+        }
+    }
+
+    private fun isRegistered(): Boolean = service.connections[clientHandle] === this
+
+    @Synchronized
+    private fun drainPendingConnects(): List<Bundle> {
+        val pending = pendingConnectBundles.toList()
+        pendingConnectBundles.clear()
+        return pending
+    }
+
+    private fun failPendingConnects(message: String) {
+        drainPendingConnects().forEach { bundle ->
+            bundle.putString(MqttServiceConstants.CALLBACK_ERROR_MESSAGE, message)
+            service.callbackToActivity(clientHandle, Status.ERROR, bundle)
+        }
+    }
+
+    private fun notifyPendingConnects(status: Status, sessionPresent: Boolean? = null, errorMessage: String? = null, exception: Throwable? = null) {
+        drainPendingConnects().forEach { bundle ->
+            if (sessionPresent != null) {
+                bundle.putBoolean(MqttServiceConstants.SESSION_PRESENT, sessionPresent)
+            }
+            if (errorMessage != null) {
+                bundle.putString(MqttServiceConstants.CALLBACK_ERROR_MESSAGE, errorMessage)
+            }
+            if (exception != null) {
+                bundle.putSerializable(MqttServiceConstants.CALLBACK_EXCEPTION, exception)
+            }
+            service.callbackToActivity(clientHandle, status, bundle)
         }
     }
 
     private fun doAfterConnectSuccess(resultBundle: Bundle) {
+        if (!isRegistered()) {
+            service.traceDebug("Drop connect success, handle no longer points to this connection")
+            setConnectingState(false)
+            failPendingConnects(NOT_CONNECTED)
+            close()
+            return
+        }
         //since the device's cpu can go to sleep, acquire a wakelock and drop it later.
         acquireWakeLock()
         service.callbackToActivity(clientHandle, Status.OK, resultBundle)
+        notifyPendingConnects(Status.OK, resultBundle.getBoolean(MqttServiceConstants.SESSION_PRESENT))
         deliverBacklog()
         setConnectingState(false)
         disconnected = false
@@ -193,6 +236,9 @@ internal class MqttConnection(
     }
 
     override fun connectComplete(reconnect: Boolean, serverURI: String) {
+        if (!isRegistered()) {
+            return
+        }
         val resultBundle = Bundle()
         resultBundle.putString(MqttServiceConstants.CALLBACK_ACTION, MqttServiceConstants.CONNECT_EXTENDED_ACTION)
         resultBundle.putBoolean(MqttServiceConstants.CALLBACK_RECONNECT, reconnect)
@@ -205,6 +251,11 @@ internal class MqttConnection(
         disconnected = true
         setConnectingState(false)
         service.callbackToActivity(clientHandle, Status.ERROR, resultBundle)
+        notifyPendingConnects(
+            Status.ERROR,
+            errorMessage = resultBundle.getString(MqttServiceConstants.CALLBACK_ERROR_MESSAGE),
+            exception = resultBundle.serializable(MqttServiceConstants.CALLBACK_EXCEPTION) as? Throwable
+        )
         releaseWakeLock()
     }
 
@@ -249,14 +300,26 @@ internal class MqttConnection(
     /**
      * Close connection from the server
      */
+    @Synchronized
     fun close() {
         service.traceDebug("close()")
+        disconnected = true
+        setConnectingState(false)
+        failPendingConnects(NOT_CONNECTED)
         try {
-            myClient?.close()
-        } catch (e: MqttException) {
-            // Pass a new bundle, let handleException stores error messages.
-            handleException(Bundle(), e)
+            alarmPingSender?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "stop ping failed: ${e.message}")
         }
+        try {
+            // force=true: disconnect is async, close() throws if still connected
+            myClient?.close(true)
+        } catch (e: Exception) {
+            Log.w(TAG, "close paho client failed: ${e.message}")
+        }
+        myClient = null
+        alarmPingSender = null
+        releaseWakeLock()
     }
 
     /**
@@ -291,6 +354,7 @@ internal class MqttConnection(
                 service.messageDatabase.persistenceDao().deleteClientHandle(clientHandle)
             }
         }
+        failPendingConnects(NOT_CONNECTED)
         releaseWakeLock()
     }
 
@@ -325,6 +389,7 @@ internal class MqttConnection(
                 service.messageDatabase.persistenceDao().deleteClientHandle(clientHandle)
             }
         }
+        failPendingConnects(NOT_CONNECTED)
         releaseWakeLock()
     }
 
@@ -352,11 +417,11 @@ internal class MqttConnection(
         qos: QoS,
         retained: Boolean,
         invocationContext: String?,
-        activityToken: IMqttToken
+        activityToken: IMqttToken?
     ): IMqttDeliveryToken? {
         val resultBundle = Bundle()
         resultBundle.putString(MqttServiceConstants.CALLBACK_ACTION, MqttServiceConstants.SEND_ACTION)
-        resultBundle.putString(MqttServiceConstants.CALLBACK_ACTIVITY_TOKEN, activityToken.toString())
+        resultBundle.putString(MqttServiceConstants.CALLBACK_ACTIVITY_TOKEN, activityToken?.toString())
         resultBundle.putString(MqttServiceConstants.CALLBACK_INVOCATION_CONTEXT, invocationContext)
         var sendToken: IMqttDeliveryToken? = null
         if (myClient != null && myClient!!.isConnected) {
@@ -366,7 +431,9 @@ internal class MqttConnection(
                 message.qos = qos.value
                 message.isRetained = retained
                 sendToken = myClient!!.publish(topic, payload, qos.value, retained, invocationContext, listener)
-                storeSendDetailsInMemory(topic, message, sendToken, invocationContext, activityToken)
+                if (activityToken != null) {
+                    storeSendDetailsInMemory(topic, message, sendToken, invocationContext, activityToken)
+                }
             } catch (e: Exception) {
                 handleException(resultBundle, e)
             }
@@ -388,17 +455,19 @@ internal class MqttConnection(
      * @param activityToken     arbitrary string to be passed back to the activity
      * @return token for tracking the operation
      */
-    fun publish(topic: String, message: MqttMessage, invocationContext: String?, activityToken: IMqttToken): IMqttDeliveryToken? {
+    fun publish(topic: String, message: MqttMessage, invocationContext: String?, activityToken: IMqttToken?): IMqttDeliveryToken? {
         val resultBundle = Bundle()
         resultBundle.putString(MqttServiceConstants.CALLBACK_ACTION, MqttServiceConstants.SEND_ACTION)
-        resultBundle.putString(MqttServiceConstants.CALLBACK_ACTIVITY_TOKEN, activityToken.toString())
+        resultBundle.putString(MqttServiceConstants.CALLBACK_ACTIVITY_TOKEN, activityToken?.toString())
         resultBundle.putString(MqttServiceConstants.CALLBACK_INVOCATION_CONTEXT, invocationContext)
         var sendToken: IMqttDeliveryToken? = null
         if (myClient != null && myClient!!.isConnected) {
             val listener: IMqttActionListener = MqttConnectionListener(resultBundle)
             try {
                 sendToken = myClient!!.publish(topic, message, invocationContext, listener)
-                storeSendDetailsInMemory(topic, message, sendToken, invocationContext, activityToken)
+                if (activityToken != null) {
+                    storeSendDetailsInMemory(topic, message, sendToken, invocationContext, activityToken)
+                }
             } catch (e: Exception) {
                 handleException(resultBundle, e)
             }
@@ -407,7 +476,9 @@ internal class MqttConnection(
             val listener: IMqttActionListener = MqttConnectionListener(resultBundle)
             try {
                 sendToken = myClient!!.publish(topic, message, invocationContext, listener)
-                storeSendDetailsInMemory(topic, message, sendToken, invocationContext, activityToken)
+                if (activityToken != null) {
+                    storeSendDetailsInMemory(topic, message, sendToken, invocationContext, activityToken)
+                }
             } catch (e: Exception) {
                 handleException(resultBundle, e)
             }
@@ -567,7 +638,7 @@ internal class MqttConnection(
      * @return an array (possibly empty) of tokens
      */
     val pendingDeliveryTokens: Array<IMqttDeliveryToken>
-        get() = myClient!!.pendingDeliveryTokens
+        get() = myClient?.pendingDeliveryTokens ?: emptyArray()
     // Implement MqttCallback
     /**
      * Callback for connectionLost
@@ -810,22 +881,22 @@ internal class MqttConnection(
      */
     fun setBufferOpts(bufferOpts: DisconnectedBufferOptions?) {
         this.disconnectedBufferOptions = bufferOpts
-        myClient!!.setBufferOpts(bufferOpts)
+        myClient?.setBufferOpts(bufferOpts)
     }
 
     val bufferedMessageCount: Int
-        get() = myClient!!.bufferedMessageCount
+        get() = myClient?.bufferedMessageCount ?: 0
 
     fun getBufferedMessage(bufferIndex: Int): MqttMessage {
-        return myClient!!.getBufferedMessage(bufferIndex)
+        return myClient?.getBufferedMessage(bufferIndex) ?: MqttMessage()
     }
 
     fun deleteBufferedMessage(bufferIndex: Int) {
-        myClient!!.deleteBufferedMessage(bufferIndex)
+        myClient?.deleteBufferedMessage(bufferIndex)
     }
 
     val inFlightMessageCount: Int
-        get() = myClient!!.inFlightMessageCount
+        get() = myClient?.inFlightMessageCount ?: 0
 
     /**
      * General-purpose IMqttActionListener for the Client context
